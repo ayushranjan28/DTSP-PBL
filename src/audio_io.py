@@ -4,70 +4,112 @@ Provides robust loading, resampling, format validation, WAV encoding, and metada
 """
 
 import io
-from typing import Tuple, Dict, Any, Union
+import os
+import tempfile
+from typing import Tuple, Dict, Any, Union, Optional
 import numpy as np
 import soundfile as sf
 import librosa
 
 
-def _read_with_pyav(source: Union[str, io.BytesIO, bytes]) -> Tuple[np.ndarray, int]:
-    """
-    Fallback audio decoder using PyAV (FFmpeg bindings).
-    Supports compressed/forensic speech formats including AMR (.amr, .awb),
-    MP3, AAC, M4A, OGG, Opus, FLAC, and uncompressed WAV.
-    """
-    import av
-
-    if isinstance(source, bytes):
-        source = io.BytesIO(source)
-
-    container = av.open(source)
+def _decode_pyav_container(container: Any, target_sr: Optional[int], mono: bool) -> Tuple[np.ndarray, int]:
+    """Decode audio stream from an opened PyAV container using AudioResampler."""
     audio_stream = next((s for s in container.streams if s.type == "audio"), None)
     if audio_stream is None:
         raise ValueError("No audio stream found in source.")
 
-    frames = []
-    orig_sr = None
-    for frame in container.decode(audio_stream):
-        if orig_sr is None:
-            orig_sr = frame.sample_rate
-        frames.append(frame.to_ndarray())
+    orig_sr = int(audio_stream.sample_rate) if audio_stream.sample_rate else (target_sr or 16000)
+    out_sr = int(target_sr) if target_sr is not None else orig_sr
+    out_layout = "mono" if mono else None
 
-    if not frames:
+    # Use planar float32 ('fltp') so each row in to_ndarray() is reliably one channel
+    resampler = av_module().AudioResampler(format="fltp", layout=out_layout, rate=out_sr)
+
+    chunks = []
+    for frame in container.decode(audio_stream):
+        for rframe in resampler.resample(frame):
+            chunks.append(rframe.to_ndarray())
+
+    for rframe in resampler.resample(None):
+        chunks.append(rframe.to_ndarray())
+
+    if not chunks:
         raise ValueError("Audio source contains no decodable frames.")
 
-    combined = np.concatenate(frames, axis=-1)
+    combined = np.concatenate(chunks, axis=-1).astype(np.float32)  # (channels, samples)
+    if combined.shape[0] == 1:
+        return combined[0], out_sr
+    return combined.T, out_sr  # (samples, channels) to match soundfile convention
 
-    # Normalize integer PCM to float32 [-1.0, 1.0]
-    if np.issubdtype(combined.dtype, np.integer):
-        max_val = float(np.iinfo(combined.dtype).max)
-        audio = (combined.astype(np.float32) / max_val)
-    else:
-        audio = combined.astype(np.float32)
 
-    # PyAV returns shape (channels, samples). Transpose to (samples, channels) like soundfile.
-    if audio.ndim == 2:
-        audio = audio.T
+def av_module() -> Any:
+    import av
+    return av
 
-    return audio, int(orig_sr)
+
+def _read_with_pyav(
+    source: Union[str, io.BytesIO, bytes],
+    target_sr: Optional[int] = 16000,
+    mono: bool = True,
+    filename: Optional[str] = None
+) -> Tuple[np.ndarray, int]:
+    """
+    Fallback audio decoder using PyAV (FFmpeg bindings).
+    Supports mobile & compressed speech formats including M4A, 3GP/3GPP, MP4,
+    AMR (.amr, .awb), AAC, MP3, OGG, Opus, WebM, CAF, FLAC, and WAV.
+    """
+    av = av_module()
+
+    if isinstance(source, bytes):
+        source = io.BytesIO(source)
+
+    try:
+        if hasattr(source, "seek"):
+            source.seek(0)
+        with av.open(source) as container:
+            return _decode_pyav_container(container, target_sr=target_sr, mono=mono)
+    except Exception as mem_err:
+        # Some mobile containers (e.g. .m4a, .3gp, .mp4, .caf) need a seekable file with extension hint
+        if isinstance(source, io.BytesIO):
+            source.seek(0)
+            raw_bytes = source.read()
+            ext = os.path.splitext(filename)[1] if filename else ".m4a"
+            if not ext:
+                ext = ".m4a"
+            tmp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
+                    tmp.write(raw_bytes)
+                    tmp_path = tmp.name
+                with av.open(tmp_path) as container:
+                    return _decode_pyav_container(container, target_sr=target_sr, mono=mono)
+            finally:
+                if tmp_path and os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+        raise mem_err
 
 
 def load_audio(
     source: Union[str, io.BytesIO, bytes],
     target_sr: int = 16000,
     mono: bool = True,
-    normalize: bool = False
+    normalize: bool = False,
+    filename: Optional[str] = None
 ) -> Tuple[np.ndarray, int]:
     """
     Load an audio signal from a filepath, BytesIO buffer, or raw audio bytes.
     Safely resamples to target_sr and converts to mono if requested.
-    Supports WAV, AMR (Adaptive Multi-Rate), MP3, M4A, FLAC, OGG, and Opus.
+    Supports WAV, AMR, M4A, 3GP, MP4, AAC, MP3, FLAC, OGG, Opus, WebM, and CAF.
 
     Parameters:
         source: Filepath string, io.BytesIO buffer, or raw audio bytes.
         target_sr: Target sample rate in Hz (default 16000 Hz).
         mono: Whether to downmix multi-channel audio to mono (default True).
         normalize: Whether to peak-normalize audio to [-0.99, 0.99] (default False).
+        filename: Optional original filename for container format hinting.
 
     Returns:
         audio: 1D numpy array of float32 samples in range [-1.0, 1.0].
@@ -82,11 +124,16 @@ def load_audio(
     try:
         audio, orig_sr = sf.read(source, dtype="float32")
     except Exception as sf_err:
-        # Fall back to PyAV for AMR, MP3, AAC, M4A, OGG, etc.
+        # Fall back to PyAV for M4A, 3GP, AMR, MP3, AAC, OGG, Opus, WebM, CAF, etc.
         try:
             if hasattr(source, "seek"):
                 source.seek(0)
-            audio, orig_sr = _read_with_pyav(source)
+            audio, orig_sr = _read_with_pyav(
+                source,
+                target_sr=target_sr,
+                mono=mono,
+                filename=filename or (source if isinstance(source, str) else None)
+            )
         except Exception as av_err:
             raise ValueError(f"Could not read audio source: soundfile error ({sf_err}), av error ({av_err})")
 

@@ -1193,6 +1193,100 @@ document.getElementById('btn-mix-custom').addEventListener('click', async () => 
   }
 });
 
+function encodeFloat32ToWavBlob(samples, sampleRate = 16000) {
+  const numSamples = samples.length;
+  const buffer = new ArrayBuffer(44 + numSamples * 2);
+  const view = new DataView(buffer);
+
+  const writeStr = (offset, str) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+  };
+
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + numSamples * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, numSamples * 2, true);
+
+  let offset = 44;
+  for (let i = 0; i < numSamples; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    offset += 2;
+  }
+  return new Blob([buffer], { type: 'audio/wav' });
+}
+
+async function decodeFileToMono16k(file) {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  const ctx = new AudioCtx();
+  try {
+    const arrayBuf = await file.arrayBuffer();
+    const decoded = await ctx.decodeAudioData(arrayBuf);
+    const targetSr = 16000;
+    const targetLen = Math.max(1, Math.ceil(decoded.duration * targetSr));
+    const offline = new OfflineAudioContext(1, targetLen, targetSr);
+    const src = offline.createBufferSource();
+    src.buffer = decoded;
+    src.connect(offline.destination);
+    src.start(0);
+    const rendered = await offline.startRendering();
+    return rendered.getChannelData(0);
+  } finally {
+    if (ctx.close) await ctx.close().catch(() => {});
+  }
+}
+
+async function wavDataUriToFloat32(dataUri) {
+  const blob = dataURItoBlob(dataUri);
+  const buf = await blob.arrayBuffer();
+  const view = new DataView(buf);
+  const numSamples = Math.floor((buf.byteLength - 44) / 2);
+  const out = new Float32Array(numSamples);
+  for (let i = 0; i < numSamples; i++) {
+    out[i] = view.getInt16(44 + i * 2, true) / 32768.0;
+  }
+  return out;
+}
+
+function downsampleArray(arr, count = 400) {
+  if (!arr || !arr.length) return [];
+  const step = Math.max(1, Math.floor(arr.length / count));
+  const res = [];
+  for (let i = 0; i < arr.length && res.length < count; i += step) {
+    res.push(Number(arr[i].toFixed(3)));
+  }
+  return res;
+}
+
+async function postUploadChunk(fileBlob, filename, refBlob = null, refName = null) {
+  const formData = new FormData();
+  formData.append('file', fileBlob, filename);
+  if (refBlob && refBlob.size > 0) {
+    formData.append('ref_file', refBlob, refName || 'clean_ref.wav');
+  }
+  const res = await fetch('/api/upload', { method: 'POST', body: formData });
+  if (!res.ok) {
+    let errMsg = res.status === 413
+      ? 'Recording chunk exceeded server payload limit (HTTP 413).'
+      : `Upload failed (HTTP ${res.status})`;
+    try {
+      const errJson = await res.json();
+      if (errJson.detail) errMsg = errJson.detail;
+    } catch (_) {}
+    throw new Error(errMsg);
+  }
+  return res.json();
+}
+
 document.getElementById('btn-upload-files').addEventListener('click', async () => {
   const noisyFileInput = document.getElementById('input-file-noisy');
   const refFileInput = document.getElementById('input-file-ref');
@@ -1203,6 +1297,10 @@ document.getElementById('btn-upload-files').addEventListener('click', async () =
     showToast('Please select a noisy audio file to upload.', 'error');
     return;
   }
+  if (noisyFile.size === 0) {
+    showToast('Selected audio file is empty (0 bytes).', 'error');
+    return;
+  }
 
   const uploadBtn = document.getElementById('btn-upload-files');
   const originalHtml = uploadBtn.innerHTML;
@@ -1210,30 +1308,76 @@ document.getElementById('btn-upload-files').addEventListener('click', async () =
   uploadBtn.disabled = true;
 
   try {
-    const formData = new FormData();
-    formData.append('file', noisyFile);
-    if (refFile && refFile.size > 0) {
-      formData.append('ref_file', refFile);
-    }
-    const res = await fetch('/api/upload', { method: 'POST', body: formData });
-    if (!res.ok) {
-      let errMsg = `Upload failed (HTTP ${res.status})`;
-      try {
-        const errJson = await res.json();
-        if (errJson.detail) errMsg = errJson.detail;
-      } catch (_) {}
-      throw new Error(errMsg);
-    }
-    const result = await res.json();
+    const MAX_DIRECT_BYTES = 1.6 * 1024 * 1024; // Keep request + base64 response safely under Vercel 4.5 MB limit
+    let result;
+    let finalNoisySrc = null;
+    let finalProcSrc = null;
 
-    // Store active uploaded blobs for subsequent operations
-    activeUploadedBlob = noisyFile;
-    activeReferenceBlob = (refFile && refFile.size > 0) ? refFile : null;
+    if (noisyFile.size <= MAX_DIRECT_BYTES && (!refFile || refFile.size <= MAX_DIRECT_BYTES)) {
+      result = await postUploadChunk(noisyFile, noisyFile.name, refFile, refFile ? refFile.name : null);
+      activeUploadedBlob = result.noisy_audio_data_uri ? dataURItoBlob(result.noisy_audio_data_uri) : noisyFile;
+      activeReferenceBlob = (refFile && refFile.size > 0 && result.has_clean_ref) ? refFile : null;
+      finalNoisySrc = result.noisy_audio_data_uri || URL.createObjectURL(noisyFile);
+      finalProcSrc = result.processed_audio_data_uri || '';
+    } else {
+      // Decode & resample large files in-browser to 16 kHz mono, then process in 45s chunks
+      uploadBtn.innerHTML = '<span>⏳ Resampling Large Audio...</span>';
+      const noisy16k = await decodeFileToMono16k(noisyFile);
+      const ref16k = (refFile && refFile.size > 0) ? await decodeFileToMono16k(refFile) : null;
+
+      const CHUNK_SAMPLES = 45 * 16000; // ~1.37 MB WAV per chunk
+      const totalChunks = Math.max(1, Math.ceil(noisy16k.length / CHUNK_SAMPLES));
+      const denoisedParts = [];
+      let totalDenoisedLen = 0;
+
+      for (let c = 0; c < totalChunks; c++) {
+        uploadBtn.innerHTML = `<span>⏳ Denoising Part ${c + 1}/${totalChunks}...</span>`;
+        const start = c * CHUNK_SAMPLES;
+        const end = Math.min(noisy16k.length, start + CHUNK_SAMPLES);
+        const chunkWav = encodeFloat32ToWavBlob(noisy16k.subarray(start, end), 16000);
+        let refChunkWav = null;
+        if (ref16k && start < ref16k.length) {
+          refChunkWav = encodeFloat32ToWavBlob(ref16k.subarray(start, Math.min(ref16k.length, end)), 16000);
+        }
+        const chunkRes = await postUploadChunk(chunkWav, noisyFile.name, refChunkWav, refFile ? refFile.name : null);
+        if (c === 0) result = chunkRes;
+        if (chunkRes.processed_audio_data_uri) {
+          const partPcm = await wavDataUriToFloat32(chunkRes.processed_audio_data_uri);
+          denoisedParts.push(partPcm);
+          totalDenoisedLen += partPcm.length;
+        }
+      }
+
+      const fullNoisyBlob = encodeFloat32ToWavBlob(noisy16k, 16000);
+      const fullDenoisedPcm = new Float32Array(totalDenoisedLen);
+      let pos = 0;
+      for (const part of denoisedParts) {
+        fullDenoisedPcm.set(part, pos);
+        pos += part.length;
+      }
+      const fullDenoisedBlob = encodeFloat32ToWavBlob(fullDenoisedPcm, 16000);
+
+      finalNoisySrc = URL.createObjectURL(fullNoisyBlob);
+      finalProcSrc = URL.createObjectURL(fullDenoisedBlob);
+
+      result.noisy_waveform = downsampleArray(noisy16k, 400);
+      result.processed_waveform = downsampleArray(fullDenoisedPcm, 400);
+      result.audio_source_name = `Uploaded: ${noisyFile.name}`;
+      if (result.audio_metadata) {
+        result.audio_metadata.duration_seconds = Number((noisy16k.length / 16000).toFixed(2));
+      }
+
+      // Keep activeUploadedBlob within serverless payload limit for subsequent filter/benchmark actions
+      activeUploadedBlob = fullNoisyBlob.size <= MAX_DIRECT_BYTES
+        ? fullNoisyBlob
+        : encodeFloat32ToWavBlob(noisy16k.subarray(0, CHUNK_SAMPLES), 16000);
+      activeReferenceBlob = null;
+    }
 
     // Reset benchmark cache and currently playing method
     benchmarkDataUris = {};
-    if (result.noisy_audio_data_uri) benchmarkDataUris['baseline'] = result.noisy_audio_data_uri;
-    if (result.processed_audio_data_uri) benchmarkDataUris['adaptive'] = result.processed_audio_data_uri;
+    if (finalNoisySrc) benchmarkDataUris['baseline'] = finalNoisySrc;
+    if (finalProcSrc) benchmarkDataUris['adaptive'] = finalProcSrc;
     currentlyPlayingMethodId = null;
     document.querySelectorAll('.table-audio-btn').forEach(b => b.textContent = '▶');
     document.querySelectorAll('.play-unnoised-btn').forEach(b => b.textContent = '▶ Listen Denoised');
@@ -1242,20 +1386,18 @@ document.getElementById('btn-upload-files').addEventListener('click', async () =
     audioNoisy.pause();
     audioProc.pause();
     audioClean.pause();
+    if (!activeReferenceBlob) {
+      audioClean.removeAttribute('src');
+      audioClean.load();
+    }
     isPlayingNoisy = false;
     isPlayingProc = false;
     isPlayingClean = false;
     btnPlayNoisy.textContent = '▶';
     btnPlayProc.textContent = '▶';
 
-    if (result.noisy_audio_data_uri) {
-      audioNoisy.src = result.noisy_audio_data_uri;
-    } else {
-      audioNoisy.src = URL.createObjectURL(noisyFile);
-    }
-    if (result.processed_audio_data_uri) {
-      audioProc.src = result.processed_audio_data_uri;
-    }
+    if (finalNoisySrc) audioNoisy.src = finalNoisySrc;
+    if (finalProcSrc) audioProc.src = finalProcSrc;
     audioNoisy.load();
     audioProc.load();
 

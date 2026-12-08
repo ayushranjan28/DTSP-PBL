@@ -516,11 +516,23 @@ def mix_custom_noise(noise_type: str = Form(...), snr_db: float = Form(...)):
 
 @app.post("/api/upload")
 async def upload_audio_file(file: UploadFile = File(...), ref_file: Optional[UploadFile] = File(None)):
-    """Upload custom WAV recording with optional clean reference."""
-    state.sync_from_disk_if_needed()
+    """Upload custom audio recording (WAV, M4A, 3GP, AMR, MP3, AAC, OGG, Opus, etc.) with optional clean reference."""
     contents = await file.read()
+    if len(contents) < 8:
+        raise HTTPException(status_code=400, detail="Uploaded audio file is empty or corrupted.")
     try:
-        aud, sr = load_audio(io.BytesIO(contents), target_sr=16000)
+        aud, sr = load_audio(io.BytesIO(contents), target_sr=16000, filename=file.filename)
+
+        # Completely clear any prior presaved/simulated state before storing the new upload
+        state.clean_reference = None
+        state.has_clean_ref = False
+        state.processed_audio = None
+        state.last_method = None
+        state.last_exec_info = {}
+        state.ml_prediction = None
+        state.benchmark_results = []
+        state.method_audio_cache = {}
+
         state.current_audio = aud
         state.sr = sr
         state.audio_source_name = f"Uploaded: {file.filename}"
@@ -530,7 +542,7 @@ async def upload_audio_file(file: UploadFile = File(...), ref_file: Optional[Upl
             ref_contents = await ref_file.read()
             if len(ref_contents) >= 8:
                 try:
-                    ref_aud, _ = load_audio(io.BytesIO(ref_contents), target_sr=16000)
+                    ref_aud, _ = load_audio(io.BytesIO(ref_contents), target_sr=16000, filename=ref_file.filename)
                     min_l = min(len(aud), len(ref_aud))
                     state.current_audio = aud[:min_l]
                     state.clean_reference = ref_aud[:min_l]
@@ -538,15 +550,7 @@ async def upload_audio_file(file: UploadFile = File(...), ref_file: Optional[Upl
                 except Exception:
                     state.clean_reference = None
                     state.has_clean_ref = False
-            else:
-                state.clean_reference = None
-                state.has_clean_ref = False
-        else:
-            state.clean_reference = None
-            state.has_clean_ref = False
 
-        state.benchmark_results = []
-        state.method_audio_cache = {}
         state.auto_denoise_current()
         state.save_to_disk()
 
@@ -584,22 +588,33 @@ async def upload_audio_file(file: UploadFile = File(...), ref_file: Optional[Upl
 async def update_state_from_files(file: Optional[UploadFile] = None, ref_file: Optional[UploadFile] = None):
     """Safely ingest audio from request payload into state buffers to ensure stateless serverless compatibility."""
     if file is not None and getattr(file, "filename", None):
+        contents = await file.read()
+        if len(contents) < 8:
+            raise HTTPException(status_code=400, detail="Uploaded audio file is empty or corrupted.")
         try:
-            contents = await file.read()
-            if len(contents) >= 8:
-                aud, sr = load_audio(io.BytesIO(contents), target_sr=16000)
-                state.current_audio = aud
-                state.sr = sr
-                state.audio_source_name = f"Uploaded: {file.filename}"
-                state.is_simulated = False
+            aud, sr = load_audio(io.BytesIO(contents), target_sr=16000, filename=file.filename)
         except Exception as e:
-            print(f"Error loading uploaded audio payload: {e}")
+            raise HTTPException(status_code=400, detail=f"Could not decode uploaded audio: {e}")
+
+        state.clean_reference = None
+        state.has_clean_ref = False
+        state.processed_audio = None
+        state.last_method = None
+        state.last_exec_info = {}
+        state.ml_prediction = None
+        state.benchmark_results = []
+        state.method_audio_cache = {}
+
+        state.current_audio = aud
+        state.sr = sr
+        state.audio_source_name = f"Uploaded: {file.filename}"
+        state.is_simulated = False
 
     if ref_file is not None and getattr(ref_file, "filename", None):
         try:
             ref_contents = await ref_file.read()
             if len(ref_contents) >= 8:
-                ref_aud, _ = load_audio(io.BytesIO(ref_contents), target_sr=16000)
+                ref_aud, _ = load_audio(io.BytesIO(ref_contents), target_sr=16000, filename=ref_file.filename)
                 min_l = min(len(state.current_audio), len(ref_aud))
                 state.current_audio = state.current_audio[:min_l]
                 state.clean_reference = ref_aud[:min_l]
@@ -629,7 +644,8 @@ async def apply_dsp_filter(
     zero_phase: bool = Form(True)
 ):
     """Execute chosen DSP filter on active audio."""
-    state.sync_from_disk_if_needed()
+    if file is None or not getattr(file, "filename", None):
+        state.sync_from_disk_if_needed()
     await update_state_from_files(file, ref_file)
     audio_in = state.current_audio
     sr = state.sr
@@ -720,7 +736,8 @@ async def run_adaptive_ml(
     ref_file: Optional[UploadFile] = File(None)
 ):
     """Run full ML diagnosis and autonomous filter execution."""
-    state.sync_from_disk_if_needed()
+    if file is None or not getattr(file, "filename", None):
+        state.sync_from_disk_if_needed()
     await update_state_from_files(file, ref_file)
     if not state.classifier.is_trained:
         raise HTTPException(status_code=500, detail="ML Classifier not trained.")
@@ -772,7 +789,8 @@ async def run_benchmark(
     ref_file: Optional[UploadFile] = File(None)
 ):
     """Execute complete benchmark matrix across all 6 filtering strategies + baseline."""
-    state.sync_from_disk_if_needed()
+    if file is None or not getattr(file, "filename", None):
+        state.sync_from_disk_if_needed()
     await update_state_from_files(file, ref_file)
     audio_in = state.current_audio
     sr = state.sr
@@ -833,7 +851,8 @@ async def export_all_unnoised_files(
     ref_file: Optional[UploadFile] = File(None)
 ):
     """Execute all filter topologies and export unnoised WAV files to outputs/denoised_showcase/."""
-    state.sync_from_disk_if_needed()
+    if file is None or not getattr(file, "filename", None):
+        state.sync_from_disk_if_needed()
     await update_state_from_files(file, ref_file)
     sr = state.sr
     audio_in = state.current_audio
@@ -842,15 +861,18 @@ async def export_all_unnoised_files(
 
     saved_files = []
 
-    # 0. Clean Reference (if available)
+    # 0. Clean Reference (if available; remove any stale file from earlier runs)
+    clean_ref_out = os.path.join(output_dir, "00_clean_reference.wav")
     if state.has_clean_ref and state.clean_reference is not None:
-        save_audio(os.path.join(output_dir, "00_clean_reference.wav"), state.clean_reference, sr)
+        save_audio(clean_ref_out, state.clean_reference, sr)
         saved_files.append({
             "name": "Clean Reference (Ground Truth)",
             "filename": "00_clean_reference.wav",
             "audio_id": "clean",
             "tag": "clean"
         })
+    elif os.path.exists(clean_ref_out):
+        os.remove(clean_ref_out)
 
     # 1. Noisy Input
     save_audio(os.path.join(output_dir, "01_noisy_input.wav"), audio_in, sr)

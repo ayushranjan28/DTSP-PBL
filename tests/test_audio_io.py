@@ -102,6 +102,41 @@ def test_load_amr_audio():
         assert len(audio_buf) == len(audio)
 
 
+def test_load_mobile_m4a_and_webm_audio():
+    import av
+
+    sr_in = 44100
+    t = np.linspace(0, 0.5, int(sr_in * 0.5), endpoint=False)
+    sig = (0.4 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+    stereo = np.vstack([sig, sig * 0.5])
+
+    for fmt, codec, ext in [("mp4", "aac", ".m4a"), ("webm", "libopus", ".webm")]:
+        rate = 44100 if fmt == "mp4" else 48000
+        n_samp = int(rate * 0.5)
+        t_fmt = np.linspace(0, 0.5, n_samp, endpoint=False)
+        sig_fmt = (0.4 * np.sin(2 * np.pi * 440 * t_fmt)).astype(np.float32)
+        stereo_fmt = np.vstack([sig_fmt, sig_fmt * 0.5])
+
+        buf = io.BytesIO()
+        with av.open(buf, mode="w", format=fmt) as out_c:
+            stream = out_c.add_stream(codec, rate=rate)
+            stream.layout = "stereo"
+            frame = av.AudioFrame.from_ndarray(stereo_fmt, format="fltp", layout="stereo")
+            frame.sample_rate = rate
+            for pkt in stream.encode(frame):
+                out_c.mux(pkt)
+            for pkt in stream.encode(None):
+                out_c.mux(pkt)
+
+        buf.seek(0)
+        audio, out_sr = load_audio(buf, target_sr=16000, filename=f"voice_memo{ext}")
+        assert out_sr == 16000
+        assert audio.ndim == 1
+        assert audio.dtype == np.float32
+        assert len(audio) >= 7000
+        assert np.all(np.isfinite(audio))
+
+
 def test_load_audio_invalid():
     with pytest.raises(ValueError):
         load_audio(io.BytesIO(b"not an audio file"))
