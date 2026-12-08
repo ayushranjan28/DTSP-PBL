@@ -1273,7 +1273,19 @@ async function postUploadChunk(fileBlob, filename, refBlob = null, refName = nul
   if (refBlob && refBlob.size > 0) {
     formData.append('ref_file', refBlob, refName || 'clean_ref.wav');
   }
-  const res = await fetch('/api/upload', { method: 'POST', body: formData });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 30000);
+  let res;
+  try {
+    res = await fetch('/api/upload', { method: 'POST', body: formData, signal: controller.signal });
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      throw new Error('Processing timed out (30s). Try a shorter clip or run locally.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
   if (!res.ok) {
     let errMsg = res.status === 413
       ? 'Recording chunk exceeded server payload limit (HTTP 413).'
@@ -1327,7 +1339,7 @@ document.getElementById('btn-upload-files').addEventListener('click', async () =
         const noisy16k = await decodeFileToMono16k(noisyFile);
         const ref16k = (refFile && refFile.size > 0) ? await decodeFileToMono16k(refFile) : null;
 
-        const CHUNK_SAMPLES = 45 * 16000; // ~1.37 MB WAV per chunk
+        const CHUNK_SAMPLES = 30 * 16000; // ~960 KB WAV per chunk for fast serverless turnaround
         const totalChunks = Math.max(1, Math.ceil(noisy16k.length / CHUNK_SAMPLES));
         const denoisedParts = [];
         let totalDenoisedLen = 0;

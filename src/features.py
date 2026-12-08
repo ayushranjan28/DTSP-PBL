@@ -10,8 +10,8 @@ Implements:
 
 from typing import Dict, List, Tuple, Any
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 import scipy.signal as signal
-import librosa
 
 FEATURE_NAMES = [
     "rms_mean",
@@ -68,8 +68,10 @@ def extract_features_from_audio(
     else:
         y = audio.copy()
 
-    # 1. Frame-level RMS Energy & Continuous Noise-Floor Weighting (No Hardcoded Thresholds)
-    rms_frames = librosa.feature.rms(y=y, frame_length=frame_length, hop_length=hop_length)[0]
+    # 1. Frame-level RMS Energy & Continuous Noise-Floor Weighting (pure NumPy, zero cold-start overhead)
+    y_padded = np.pad(y, (frame_length // 2, frame_length // 2), mode="constant")
+    frames = sliding_window_view(y_padded, frame_length)[::hop_length]
+    rms_frames = np.sqrt(np.mean(frames ** 2, axis=1) + 1e-16)
     # Exclude pure digital zero-padding frames (e.g. zero-padded lead-in/lead-out in benchmark files)
     non_zero_indices = np.where(rms_frames > 2e-4)[0]
     active_rms = rms_frames[non_zero_indices] if len(non_zero_indices) >= 5 else rms_frames
@@ -89,17 +91,23 @@ def extract_features_from_audio(
         quiet_indices = np.where(rms_frames <= thresh_25)[0]
     w_floor = float(np.tanh(floor_to_peak_ratio * 5.0) * 0.80)
 
-    # 2. Zero-Crossing Rate (continuously weighted by w_floor)
-    zcr_all = librosa.feature.zero_crossing_rate(y=y, frame_length=frame_length, hop_length=hop_length)[0]
+    # 2. Zero-Crossing Rate (pure NumPy, continuously weighted by w_floor)
+    zcr_all = np.mean(np.abs(np.diff(np.signbit(frames), axis=1)), axis=1)
     zcr_quiet = zcr_all[quiet_indices] if len(quiet_indices) > 0 else zcr_all
     zcr_mean = float(w_floor * np.mean(zcr_quiet) + (1.0 - w_floor) * np.mean(zcr_all))
     zcr_std = float(np.std(zcr_all))
 
-    # 3. Spectral Centroid, Flatness, Roll-off, Bandwidth (continuously weighted by w_floor)
-    centroid_all = librosa.feature.spectral_centroid(y=y, sr=sr, n_fft=frame_length, hop_length=hop_length)[0]
-    flatness_all = librosa.feature.spectral_flatness(y=y, n_fft=frame_length, hop_length=hop_length)[0]
-    rolloff_all = librosa.feature.spectral_rolloff(y=y, sr=sr, n_fft=frame_length, hop_length=hop_length, roll_percent=0.85)[0]
-    bandwidth_all = librosa.feature.spectral_bandwidth(y=y, sr=sr, n_fft=frame_length, hop_length=hop_length)[0]
+    # 3. Spectral Centroid, Flatness, Roll-off, Bandwidth (pure SciPy/NumPy for zero cold-start overhead)
+    _, _, zxx_f = signal.stft(y, fs=sr, window="hann", nperseg=frame_length, noverlap=frame_length - hop_length, boundary="zeros")
+    S_mag = np.abs(zxx_f) * np.sqrt(frame_length)
+    freqs_f = np.fft.rfftfreq(frame_length, d=1.0 / sr)[:, np.newaxis]
+    S_sum = np.sum(S_mag, axis=0) + 1e-12
+    centroid_all = np.sum(freqs_f * S_mag, axis=0) / S_sum
+    bandwidth_all = np.sqrt(np.sum(((freqs_f - centroid_all[np.newaxis, :]) ** 2) * S_mag, axis=0) / S_sum)
+    flatness_all = np.exp(np.mean(np.log(S_mag + 1e-10), axis=0)) / (np.mean(S_mag, axis=0) + 1e-10)
+    cum_energy = np.cumsum(S_mag, axis=0)
+    rolloff_idx = np.argmax(cum_energy >= 0.85 * S_sum[np.newaxis, :], axis=0)
+    rolloff_all = freqs_f[rolloff_idx, 0]
 
     if len(quiet_indices) > 0:
         spectral_centroid_mean = float(w_floor * np.mean(centroid_all[quiet_indices]) + (1.0 - w_floor) * np.mean(centroid_all))
@@ -122,7 +130,8 @@ def extract_features_from_audio(
     freqs, psd_global = signal.welch(y, fs=sr, nperseg=nperseg_global, nfft=nfft)
     psd_g_norm = psd_global / (np.sum(psd_global) + 1e-12)
 
-    S_power = np.abs(librosa.stft(y, n_fft=nfft, win_length=frame_length, hop_length=hop_length)) ** 2
+    _, _, zxx_p = signal.stft(y, fs=sr, window=signal.windows.hann(frame_length, sym=False), nperseg=frame_length, noverlap=frame_length - hop_length, nfft=nfft, boundary="zeros")
+    S_power = (np.abs(zxx_p) ** 2) * frame_length
     valid_q = quiet_indices[quiet_indices < S_power.shape[1]]
     if len(valid_q) > 0:
         psd_floor = np.mean(S_power[:, valid_q], axis=1)

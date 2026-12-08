@@ -572,12 +572,19 @@ async def upload_audio_file(file: UploadFile = File(...), ref_file: Optional[Upl
             )
 
         status = get_status()
+        omit_noisy_b64 = (
+            bool(file.filename)
+            and file.filename.lower().endswith((".wav", ".wave"))
+            and len(state.current_audio) > 20 * state.sr
+        )
+        noisy_uri = "" if omit_noisy_b64 else status.get("noisy_audio_data_uri", "")
+        status["noisy_audio_data_uri"] = noisy_uri
         return {
             **status,
-            "noisy_audio_data_uri": audio_to_base64_data_uri(state.current_audio, state.sr),
-            "processed_audio_data_uri": audio_to_base64_data_uri(state.processed_audio, state.sr),
-            "noisy_waveform": get_downsampled_waveform(state.current_audio),
-            "processed_waveform": get_downsampled_waveform(state.processed_audio),
+            "noisy_audio_data_uri": noisy_uri,
+            "processed_audio_data_uri": status.get("processed_audio_data_uri", ""),
+            "noisy_waveform": status.get("noisy_waveform", []),
+            "processed_waveform": status.get("processed_waveform", []),
             "prediction": state.ml_prediction,
             "metrics": metrics
         }
