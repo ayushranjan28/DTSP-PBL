@@ -4,11 +4,15 @@ data/external_benchmarks/
 data/train_corpus/
 data/train_real_noise/
 data/unseen_speakers_test/
+data/forensic_cases/
+data/test_samples/
 unseen_test_uploads/
 outputs/
 matlab/
 tests/
 scripts/
+*.docx
+README*.md
 .pytest_cache/
 __pycache__/
 .git

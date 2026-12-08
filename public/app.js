@@ -1309,69 +1309,87 @@ document.getElementById('btn-upload-files').addEventListener('click', async () =
 
   try {
     const MAX_DIRECT_BYTES = 1.6 * 1024 * 1024; // Keep request + base64 response safely under Vercel 4.5 MB limit
+    const isNativeServerFormat = (f) => !f || /\.(wav|wave|flac|ogg)$/i.test(f.name || '');
+    const needsBrowserTranscode =
+      noisyFile.size > MAX_DIRECT_BYTES ||
+      (refFile && refFile.size > MAX_DIRECT_BYTES) ||
+      !isNativeServerFormat(noisyFile) ||
+      (refFile && refFile.size > 0 && !isNativeServerFormat(refFile));
+
     let result;
     let finalNoisySrc = null;
     let finalProcSrc = null;
+    let handledInBrowser = false;
 
-    if (noisyFile.size <= MAX_DIRECT_BYTES && (!refFile || refFile.size <= MAX_DIRECT_BYTES)) {
+    if (needsBrowserTranscode) {
+      try {
+        uploadBtn.innerHTML = '<span>⏳ Decoding & Resampling Audio...</span>';
+        const noisy16k = await decodeFileToMono16k(noisyFile);
+        const ref16k = (refFile && refFile.size > 0) ? await decodeFileToMono16k(refFile) : null;
+
+        const CHUNK_SAMPLES = 45 * 16000; // ~1.37 MB WAV per chunk
+        const totalChunks = Math.max(1, Math.ceil(noisy16k.length / CHUNK_SAMPLES));
+        const denoisedParts = [];
+        let totalDenoisedLen = 0;
+
+        for (let c = 0; c < totalChunks; c++) {
+          if (totalChunks > 1) {
+            uploadBtn.innerHTML = `<span>⏳ Denoising Part ${c + 1}/${totalChunks}...</span>`;
+          }
+          const start = c * CHUNK_SAMPLES;
+          const end = Math.min(noisy16k.length, start + CHUNK_SAMPLES);
+          const chunkWav = encodeFloat32ToWavBlob(noisy16k.subarray(start, end), 16000);
+          let refChunkWav = null;
+          if (ref16k && start < ref16k.length) {
+            refChunkWav = encodeFloat32ToWavBlob(ref16k.subarray(start, Math.min(ref16k.length, end)), 16000);
+          }
+          const chunkRes = await postUploadChunk(chunkWav, noisyFile.name, refChunkWav, refFile ? refFile.name : null);
+          if (c === 0) result = chunkRes;
+          if (chunkRes.processed_audio_data_uri) {
+            const partPcm = await wavDataUriToFloat32(chunkRes.processed_audio_data_uri);
+            denoisedParts.push(partPcm);
+            totalDenoisedLen += partPcm.length;
+          }
+        }
+
+        const fullNoisyBlob = encodeFloat32ToWavBlob(noisy16k, 16000);
+        const fullDenoisedPcm = new Float32Array(totalDenoisedLen);
+        let pos = 0;
+        for (const part of denoisedParts) {
+          fullDenoisedPcm.set(part, pos);
+          pos += part.length;
+        }
+        const fullDenoisedBlob = encodeFloat32ToWavBlob(fullDenoisedPcm, 16000);
+
+        finalNoisySrc = URL.createObjectURL(fullNoisyBlob);
+        finalProcSrc = URL.createObjectURL(fullDenoisedBlob);
+
+        result.noisy_waveform = downsampleArray(noisy16k, 400);
+        result.processed_waveform = downsampleArray(fullDenoisedPcm, 400);
+        result.audio_source_name = `Uploaded: ${noisyFile.name}`;
+        if (result.audio_metadata) {
+          result.audio_metadata.duration_seconds = Number((noisy16k.length / 16000).toFixed(2));
+        }
+
+        activeUploadedBlob = fullNoisyBlob.size <= MAX_DIRECT_BYTES
+          ? fullNoisyBlob
+          : encodeFloat32ToWavBlob(noisy16k.subarray(0, CHUNK_SAMPLES), 16000);
+        activeReferenceBlob = null;
+        handledInBrowser = true;
+      } catch (decodeErr) {
+        // Browser could not decode format (e.g. .amr); fall back to direct server upload
+        if (noisyFile.size > 4.2 * 1024 * 1024) {
+          throw decodeErr;
+        }
+      }
+    }
+
+    if (!handledInBrowser) {
       result = await postUploadChunk(noisyFile, noisyFile.name, refFile, refFile ? refFile.name : null);
       activeUploadedBlob = result.noisy_audio_data_uri ? dataURItoBlob(result.noisy_audio_data_uri) : noisyFile;
       activeReferenceBlob = (refFile && refFile.size > 0 && result.has_clean_ref) ? refFile : null;
       finalNoisySrc = result.noisy_audio_data_uri || URL.createObjectURL(noisyFile);
       finalProcSrc = result.processed_audio_data_uri || '';
-    } else {
-      // Decode & resample large files in-browser to 16 kHz mono, then process in 45s chunks
-      uploadBtn.innerHTML = '<span>⏳ Resampling Large Audio...</span>';
-      const noisy16k = await decodeFileToMono16k(noisyFile);
-      const ref16k = (refFile && refFile.size > 0) ? await decodeFileToMono16k(refFile) : null;
-
-      const CHUNK_SAMPLES = 45 * 16000; // ~1.37 MB WAV per chunk
-      const totalChunks = Math.max(1, Math.ceil(noisy16k.length / CHUNK_SAMPLES));
-      const denoisedParts = [];
-      let totalDenoisedLen = 0;
-
-      for (let c = 0; c < totalChunks; c++) {
-        uploadBtn.innerHTML = `<span>⏳ Denoising Part ${c + 1}/${totalChunks}...</span>`;
-        const start = c * CHUNK_SAMPLES;
-        const end = Math.min(noisy16k.length, start + CHUNK_SAMPLES);
-        const chunkWav = encodeFloat32ToWavBlob(noisy16k.subarray(start, end), 16000);
-        let refChunkWav = null;
-        if (ref16k && start < ref16k.length) {
-          refChunkWav = encodeFloat32ToWavBlob(ref16k.subarray(start, Math.min(ref16k.length, end)), 16000);
-        }
-        const chunkRes = await postUploadChunk(chunkWav, noisyFile.name, refChunkWav, refFile ? refFile.name : null);
-        if (c === 0) result = chunkRes;
-        if (chunkRes.processed_audio_data_uri) {
-          const partPcm = await wavDataUriToFloat32(chunkRes.processed_audio_data_uri);
-          denoisedParts.push(partPcm);
-          totalDenoisedLen += partPcm.length;
-        }
-      }
-
-      const fullNoisyBlob = encodeFloat32ToWavBlob(noisy16k, 16000);
-      const fullDenoisedPcm = new Float32Array(totalDenoisedLen);
-      let pos = 0;
-      for (const part of denoisedParts) {
-        fullDenoisedPcm.set(part, pos);
-        pos += part.length;
-      }
-      const fullDenoisedBlob = encodeFloat32ToWavBlob(fullDenoisedPcm, 16000);
-
-      finalNoisySrc = URL.createObjectURL(fullNoisyBlob);
-      finalProcSrc = URL.createObjectURL(fullDenoisedBlob);
-
-      result.noisy_waveform = downsampleArray(noisy16k, 400);
-      result.processed_waveform = downsampleArray(fullDenoisedPcm, 400);
-      result.audio_source_name = `Uploaded: ${noisyFile.name}`;
-      if (result.audio_metadata) {
-        result.audio_metadata.duration_seconds = Number((noisy16k.length / 16000).toFixed(2));
-      }
-
-      // Keep activeUploadedBlob within serverless payload limit for subsequent filter/benchmark actions
-      activeUploadedBlob = fullNoisyBlob.size <= MAX_DIRECT_BYTES
-        ? fullNoisyBlob
-        : encodeFloat32ToWavBlob(noisy16k.subarray(0, CHUNK_SAMPLES), 16000);
-      activeReferenceBlob = null;
     }
 
     // Reset benchmark cache and currently playing method
